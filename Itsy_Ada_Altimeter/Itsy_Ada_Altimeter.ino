@@ -2,6 +2,9 @@
 #include <Adafruit_MPL3115A2.h>
 #include <Adafruit_MPL115A2.h>
 #include <math.h>
+#include <SPI.h>
+#include <SdFat.h>
+
 
 // ==================== CONFIG ====================
 bool isAda;
@@ -17,15 +20,28 @@ MPLType mplType = MPL_NONE;
 Adafruit_MPL3115A2 mpl3115;
 Adafruit_MPL115A2 mpl115;
 
+// ==================== SD CARD CONFIG ====================
+const unsigned int SD_CS_PIN = 4;
+const unsigned long SD_SYNC_INTERVAL_MS = 1000; // Trade between write performance and reducing data loss 
+
+SdFs sd;
+FsFile flightFile;
+
+bool sd_ready = false;
+bool sd_error = false;
+
+unsigned long last_sd_sync = 0;
+char flight_filename[24];
+
 // ==================== MEASUREMENTS ====================
 // All internal altitude measurements in meters
 float baseline_altitude = 0;
 float absolute_altitude = 0;
 float relative_altitude = 0;
-float highest_altitude = 3105;
+float highest_altitude = 0;
 
-float pressure_kPa = 0;
-float temperature_C = 0;
+float pressure_kPa = NAN;
+float temperature_C = NAN;
 
 const float SEA_LEVEL_PRESSURE_KPA = 101.325;
 const float METERS_TO_FEET = 3.28084;
@@ -76,8 +92,6 @@ unsigned int beeps_remaining = 0;
 unsigned long reported_altitude_ft = 0;
 
 
-
-
 // ==================== PINS ====================
 // Adalogger pins
 unsigned int ada_gLed = 8;
@@ -97,6 +111,169 @@ unsigned int filter_index = 0;
 unsigned int filter_count = 0;
 float filter_sum = 0;
 
+// ==================== SD ERROR HANDLING ====================
+void handleSDError(const char* reason) {
+  sd_ready = false;
+  sd_error = true;
+
+  if (flightFile.isOpen()) {
+    flightFile.close();
+  }
+
+  if (isAda) {
+    digitalWrite(ada_gLed, HIGH);
+  }
+
+  Serial.print("SD ERROR: ");
+  Serial.println(reason);
+
+  Serial.print("SD error code: 0x");
+  Serial.println(sd.sdErrorCode(), HEX);
+
+  Serial.print("SD error data: 0x");
+  Serial.println(sd.sdErrorData(), HEX);
+}
+
+// ==================== SD INITIALIZATION ====================
+bool initializeSD() {
+
+  if (!isAda) {
+    return false;
+  }
+
+  Serial.println("Initializing SD card...");
+
+  if (!sd.begin(
+        SdSpiConfig(
+          SD_CS_PIN,
+          SHARED_SPI,
+          SD_SCK_MHZ(4)
+        ))) {
+
+    handleSDError("sd.begin() failed");
+    return false;
+  }
+
+  Serial.println("SD card mounted successfully.");
+
+  bool filename_found = false;
+
+  for (unsigned int i = 0; i < 10000; i++) {
+
+    snprintf(
+      flight_filename,
+      sizeof(flight_filename),
+      "flight_%04u.csv",
+      i
+    );
+
+    if (!sd.exists(flight_filename)) {
+      filename_found = true;
+      break;
+    }
+  }
+
+  if (!filename_found) {
+    handleSDError("No available filenames");
+    return false;
+  }
+
+  Serial.print("Attempting to create: ");
+  Serial.println(flight_filename);
+
+  if (!flightFile.open(
+        flight_filename,
+        O_WRONLY | O_CREAT | O_EXCL)) {
+
+    handleSDError("File creation failed");
+    return false;
+  }
+
+  Serial.println("File created successfully.");
+
+  flightFile.println(
+    "time_us,pressure_kPa,temperature_C,"
+    "raw_altitude_ft,filtered_altitude_ft,"
+    "highest_altitude_ft"
+  );
+
+  if (flightFile.getWriteError()) {
+    handleSDError("CSV header write failed");
+    return false;
+  }
+
+  if (!flightFile.sync()) {
+    handleSDError("Initial sync failed");
+    return false;
+  }
+
+  sd_ready = true;
+  sd_error = false;
+  last_sd_sync = millis();
+
+  Serial.print("SD Initialized: ");
+  Serial.println(flight_filename);
+
+  return true;
+}
+// ==================== SD WRITE ====================
+void writeSD(
+  unsigned long timestamp_us,
+  float pressure,
+  float temperature,
+  float raw_altitude_ft,
+  float filtered_altitude_ft,
+  float highest_altitude_ft
+) {
+
+  if (!isAda || !sd_ready || sd_error) {
+    return;
+  }
+
+  flightFile.print(timestamp_us);
+  flightFile.print(",");
+
+  flightFile.print(pressure, 6);
+  flightFile.print(",");
+
+  flightFile.print(temperature, 6);
+  flightFile.print(",");
+
+  flightFile.print(raw_altitude_ft, 4);
+  flightFile.print(",");
+
+  flightFile.print(filtered_altitude_ft, 4);
+  flightFile.print(",");
+
+  flightFile.println(highest_altitude_ft, 4);
+
+  // Detect write failures, including a full card
+  if (flightFile.getWriteError()) {
+    handleSDError("Measurement write failed");
+  }
+}
+
+// ==================== SD SERVICE ====================
+
+void serviceSD() {
+  if (!isAda || !sd_ready || sd_error) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - last_sd_sync >= SD_SYNC_INTERVAL_MS) {
+
+    if (!flightFile.sync() ||
+        flightFile.getWriteError()) {
+
+      handleSDError("Periodic sync failed");
+      return;
+    }
+
+    last_sd_sync = millis();
+  }
+}
 
 // ==================== FILTER FUNCTIONS ====================
 float filterAltitude(float altitude) {
@@ -128,15 +305,15 @@ void startDigit() {
   // Represent zero with ten beeps
   beeps_remaining = (digit == 0) ? 10 : digit;
 
-  tone(buzz, BUZZ_FREQ);
+  // tone(buzz, BUZZ_FREQ);
   setBuzzerState(BUZZ_SHORT);
 }
 
 void startBuzzerSequence() {
   // Snapshot the current highest altitude
   reported_altitude_ft = (unsigned long)roundf(
-    // fmaxf(0.0f, highest_altitude * METERS_TO_FEET)
-    fmaxf(0.0f, highest_altitude)
+    fmaxf(0.0f, highest_altitude * METERS_TO_FEET)
+    // fmaxf(0.0f, highest_altitude)
   );
 
   // Convert altitude into individual digits
@@ -149,7 +326,7 @@ void startBuzzerSequence() {
 
   digit_index = 0;
 
-  tone(buzz, BUZZ_FREQ);
+  // tone(buzz, BUZZ_FREQ);
   setBuzzerState(BUZZ_LONG);
 }
 
@@ -197,7 +374,7 @@ void serviceBuzzer() {
 
     case BUZZ_SHORT_GAP:
       if (elapsed >= SHORT_GAP_MS) {
-        tone(buzz, BUZZ_FREQ);
+        // tone(buzz, BUZZ_FREQ);
         setBuzzerState(BUZZ_SHORT);
       }
       break;
@@ -226,34 +403,39 @@ void turnOnLeds(bool isAda, bool state) {
   }
 }
 
-
-
+// ==================== LED SERVICE ====================
 void serviceLEDs() {
   unsigned long now = millis();
-
-  // Solid red indicates altimeter error or no valid measurements for 2 seconds
-  if (mpl_error ||
-      (has_valid_read &&
-       now - last_valid_read >= MPL_TIMEOUT_MS)) {
-    digitalWrite(rLed, HIGH);
-    return;
-  }
-
-
-  if (!has_valid_read) {
-    digitalWrite(rLed, LOW);
-    return;
-  }
-
-  // Independent heartbeat
-  bool led_state =
+  bool heartbeat =
     (now % LED_PERIOD_MS) < LED_PULSE_MS;
 
-  digitalWrite(rLed, led_state);
+  // ==================== RED LED ====================
+  bool altimeter_fault =
+    mpl_error ||
+    (has_valid_read &&
+     now - last_valid_read >= MPL_TIMEOUT_MS);
+
+  if (altimeter_fault) {
+    digitalWrite(rLed, HIGH);
+  } else if (!has_valid_read) {
+    digitalWrite(rLed, LOW);
+  } else {
+    digitalWrite(rLed, heartbeat);
+  }
+
+  // ==================== GREEN LED ====================
+  if (isAda) {
+    if (sd_error) {
+      digitalWrite(ada_gLed, HIGH);
+    } else if (sd_ready) {
+      digitalWrite(ada_gLed, heartbeat);
+    } else {
+      digitalWrite(ada_gLed, LOW);
+    }
+  }
 }
 
 // ==================== ALTITUDE CALCULATION ====================
-
 float pressureToAltitude(float pressure) {
   return 44330.0f * (1.0f - pow(pressure / SEA_LEVEL_PRESSURE_KPA, 0.1902949f));
 }
@@ -272,7 +454,6 @@ bool readMPL115(float &altitude) {
 }
 
 // ==================== INITIALIZATION ====================
-
 bool initializeMPL() {
   // Try MPL3115A2 first
   Serial.println("Trying MPL3115A2...");
@@ -303,7 +484,6 @@ bool initializeMPL() {
 }
 
 // ==================== BASELINE CALIBRATION ====================
-
 bool calibrateAltitude() {
   Serial.println("Calibrating ground altitude...");
   float total_altitude = 0;
@@ -355,7 +535,6 @@ bool calibrateAltitude() {
 }
 
 // ==================== PROCESS ALTITUDE ====================
-
 void processAltitude(float altitude) {
   if (!isfinite(altitude)) {
     mpl_error = true;
@@ -383,7 +562,11 @@ void processAltitude(float altitude) {
     highest_altitude = filtered_altitude;
   }
 
-  Serial.print(micros());
+  // Capture one timestamp for both outputs
+  unsigned long timestamp_us = micros();
+
+  // ==================== SERIAL OUTPUT ====================
+  Serial.print(timestamp_us);
   Serial.print(",");
 
   Serial.print(pressure_kPa, 6);
@@ -392,17 +575,26 @@ void processAltitude(float altitude) {
   Serial.print(temperature_C, 6);
   Serial.print(",");
 
-  Serial.print(relative_altitude * 3.28084, 4);
+  Serial.print(relative_altitude * METERS_TO_FEET, 4);
   Serial.print(",");
 
-  Serial.print(filtered_altitude * 3.28084, 4);
+  Serial.print(filtered_altitude * METERS_TO_FEET, 4);
   Serial.print(",");
 
-  Serial.println(highest_altitude * 3.28084, 4);
+  Serial.println(highest_altitude * METERS_TO_FEET, 4);
 
   last_valid_read = millis();
   has_valid_read = true;
   mpl_error = false;
+
+  writeSD(
+    timestamp_us,
+    pressure_kPa,
+    temperature_C,
+    relative_altitude * METERS_TO_FEET,
+    filtered_altitude * METERS_TO_FEET,
+    highest_altitude * METERS_TO_FEET
+  );
 }
 
 // ==================== MPL SERVICE ====================
@@ -462,7 +654,7 @@ void setup() {
   pinMode(rLed, OUTPUT);
   pinMode(board_sel, INPUT);
   pinMode(buzz, OUTPUT);
-  tone(buzz, 2700);  // Start tone
+  // tone(buzz, 2700);  // Start tone
 
   isAda = digitalRead(board_sel);
 
@@ -487,6 +679,20 @@ void setup() {
     }
   }
 
+  // Initialize SD card if supported
+  // Failure does not prevent normal operation
+  if (isAda) {
+    if (!initializeSD()) {
+      Serial.println(
+        "Continuing without SD logging."
+      );
+    }
+  } else {
+    Serial.println(
+      "Non-Adalogger board: SD disabled."
+    );
+  }
+
   // Start the first asynchronous conversion || Characteristic of the 3115A2
   if (mplType == MPL_3115A2) {
     mpl3115.startOneShot();
@@ -494,7 +700,7 @@ void setup() {
 
   last_mpl_read = millis();
   Serial.println("MPL Initialized Successfully!");
-  turnOnLeds(isAda, false);
+  serviceLEDs();
   noTone(buzz);
 }
 
@@ -503,4 +709,5 @@ void loop() {
   serviceMPL();
   serviceLEDs();
   serviceBuzzer();
+  serviceSD();
 }
