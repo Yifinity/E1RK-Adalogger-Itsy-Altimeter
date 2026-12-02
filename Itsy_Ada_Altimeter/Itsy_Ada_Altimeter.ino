@@ -24,8 +24,8 @@ Adafruit_MPL115A2 mpl115;
 const unsigned int SD_CS_PIN = 4;
 const unsigned long SD_SYNC_INTERVAL_MS = 1000; // Trade between write performance and reducing data loss 
 
-SdFs sd;
-FsFile flightFile;
+SdFat32 sd;
+File32 flightFile;
 
 bool sd_ready = false;
 bool sd_error = false;
