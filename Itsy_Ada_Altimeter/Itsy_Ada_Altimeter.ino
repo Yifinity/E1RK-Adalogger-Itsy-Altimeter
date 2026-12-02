@@ -305,7 +305,7 @@ void startDigit() {
   // Represent zero with ten beeps
   beeps_remaining = (digit == 0) ? 10 : digit;
 
-  // tone(buzz, BUZZ_FREQ);
+  tone(buzz, BUZZ_FREQ);
   setBuzzerState(BUZZ_SHORT);
 }
 
@@ -326,7 +326,7 @@ void startBuzzerSequence() {
 
   digit_index = 0;
 
-  // tone(buzz, BUZZ_FREQ);
+  tone(buzz, BUZZ_FREQ);
   setBuzzerState(BUZZ_LONG);
 }
 
@@ -374,7 +374,7 @@ void serviceBuzzer() {
 
     case BUZZ_SHORT_GAP:
       if (elapsed >= SHORT_GAP_MS) {
-        // tone(buzz, BUZZ_FREQ);
+        tone(buzz, BUZZ_FREQ);
         setBuzzerState(BUZZ_SHORT);
       }
       break;
@@ -654,7 +654,7 @@ void setup() {
   pinMode(rLed, OUTPUT);
   pinMode(board_sel, INPUT);
   pinMode(buzz, OUTPUT);
-  // tone(buzz, 2700);  // Start tone
+  tone(buzz, 2700);  // Start tone
 
   isAda = digitalRead(board_sel);
 

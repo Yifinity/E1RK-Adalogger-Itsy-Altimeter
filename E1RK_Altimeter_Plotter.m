@@ -1,7 +1,7 @@
 clear; clc; close all;
 
 %% Import Data
-data = readtable('flight_0000.csv'); % change  to file you want
+data = readtable('flight_0001.csv'); % change  to file you want
 
 % Convert timestamps from microseconds to elapsed seconds
 t = (data.time_us - data.time_us(1)) / 1e6;
