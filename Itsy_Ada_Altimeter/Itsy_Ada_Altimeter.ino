@@ -60,7 +60,6 @@ bool has_valid_read = false;
 bool mpl_error = false;
 
 // ==================== BUZZER CONFIG ====================
-// ==================== BUZZER CONFIG ====================
 
 const unsigned int BUZZ_FREQ = 2700;
 
